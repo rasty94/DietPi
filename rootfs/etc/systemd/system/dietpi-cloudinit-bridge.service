@@ -1,0 +1,16 @@
+[Unit]
+Description=DietPi-CloudInit Bridge
+# After cloud-init has fetched and processed the basic instance data
+After=cloud-init-local.service
+# Before DietPi starts its own first-boot automation
+Before=dietpi-firstboot.service
+ConditionPathExists=/run/cloud-init/instance-data.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StandardOutput=journal+console
+ExecStart=/boot/dietpi/func/dietpi-cloudinit-bridge
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,88 @@
+#!/bin/bash
+{
+	#////////////////////////////////////
+	# DietPi-CloudInit Bridge
+	#
+	#////////////////////////////////////
+	# Bridging cloud-init metadata to dietpi.txt automation
+	#////////////////////////////////////
+
+	# Import DietPi-Globals
+	. /boot/dietpi/func/dietpi-globals
+	readonly G_PROGRAM_NAME='DietPi-CloudInit-Bridge'
+
+	# Function to fetch from metadata service (IMDSv1/v2 fallback)
+	Fetch_Metadata() {
+		local path=$1
+		local token
+		# Try to get IMDSv2 token first
+		token=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" 2>/dev/null)
+		if [[ $token ]]; then
+			curl -s -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/$path"
+		else
+			# Fallback to IMDSv1
+			curl -s "http://169.254.169.254/latest/$path"
+		fi
+	}
+
+	# Wait for cloud-init to finish its local/init stage
+	# Standard cloud-init units: cloud-init-local.service, cloud-init.service
+	G_DIETPI-NOTIFY 2 'Waiting for cloud-init metadata...'
+	
+	# Detect environment
+	local is_metadata_service=0
+	if curl -s -m 2 http://169.254.169.254/latest/meta-data/ &>/dev/null; then
+		is_metadata_service=1
+		G_DIETPI-NOTIFY 2 'Metadata service detected (169.254.169.254)'
+	fi
+
+	if (( is_metadata_service )); then
+		# Fetch Hostname
+		local hostname=$(Fetch_Metadata "meta-data/local-hostname")
+		if [[ $hostname ]]; then
+			G_DIETPI-NOTIFY 2 "Cloud Hostname: $hostname"
+			G_CONFIG_INJECT 'AUTO_SETUP_NET_HOSTNAME=' "AUTO_SETUP_NET_HOSTNAME=$hostname" /boot/dietpi.txt
+		fi
+
+		# Fetch SSH Public Keys
+		local pubkeys=$(Fetch_Metadata "meta-data/public-keys/")
+		if [[ $pubkeys ]]; then
+			# Metadata service can have multiple keys under index/openssh-key
+			for key_idx in $pubkeys; do
+				local key_val=$(Fetch_Metadata "meta-data/public-keys/${key_idx%/*}/openssh-key")
+				if [[ $key_val ]]; then
+					G_DIETPI-NOTIFY 2 "Adding SSH key: $key_idx"
+					G_CONFIG_INJECT 'AUTO_SETUP_SSH_PUBKEY=' "AUTO_SETUP_SSH_PUBKEY=$key_val" /boot/dietpi.txt
+				fi
+			done
+		fi
+	fi
+
+	# Handle instance-data.json if exists (standard for cloud-init >= 18.x)
+	# This avoids multiple metadata service calls and handles user-data as well
+	if [[ -f '/run/cloud-init/instance-data.json' ]]; then
+		G_DIETPI-NOTIFY 2 'Processing instance-data.json'
+		
+		# Define a helper to extract values using python if jq is missing
+		Extract_JSON_Val() {
+			local key=$1
+			python3 -c "import json,sys; obj=json.load(sys.stdin); print(obj.get($key, ''))" < /run/cloud-init/instance-data.json
+		}
+
+		# Hostname from metadata
+		local hostname=$(python3 -c "import json; d=json.load(open('/run/cloud-init/instance-data.json')); print(d.get('ds', {}).get('meta_data', {}).get('local-hostname', ''))")
+		[[ $hostname ]] && G_CONFIG_INJECT 'AUTO_SETUP_NET_HOSTNAME=' "AUTO_SETUP_NET_HOSTNAME=$hostname" /boot/dietpi.txt
+
+		# Packages from user-data (direct mapping to apt)
+		# cloud-init user-data is usually under 'v1' -> 'user_data' in instance-data.json
+		# however, cloud-init already parses 'packages' into its internal state
+		local packages=$(python3 -c "import json; d=json.load(open('/run/cloud-init/instance-data.json')); print(' '.join(d.get('ds', {}).get('user_data', {}).get('packages', [])))")
+		if [[ $packages ]]; then
+			G_DIETPI-NOTIFY 2 "Cloud APT Packages: $packages"
+			G_CONFIG_INJECT 'AUTO_SETUP_APT_INSTALLS=' "AUTO_SETUP_APT_INSTALLS=$packages" /boot/dietpi.txt
+		fi
+	fi
+
+	G_DIETPI-NOTIFY 0 'CloudInit metadata bridged to dietpi.txt'
+	exit 0
+}
